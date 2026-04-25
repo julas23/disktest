@@ -17,10 +17,6 @@ CTRL_SLOT=""
 SMART_BASE_DEV=""
 declare -a PD_IDS=()
 
-EMAIL_RECIPIENT="julianoas@gmail.com"
-EMAIL_FROM="disktest@$(hostname -f 2>/dev/null || hostname -s)"
-GMAIL_MX="gmail-smtp-in.l.google.com"
-
 # Thresholds para suspeita de problema
 THRESH_TEMP=55          # °C
 THRESH_DEFECTS=0        # grown defects
@@ -43,11 +39,6 @@ install_deps() {
     if ! command -v ssacli &>/dev/null; then
         apt-get install -y -qq ssacli 2>>"$LOGFILE" \
             || log_warn "ssacli não disponível — diagnóstico HP será limitado"
-    fi
-
-    # dig para resolução MX dinâmica (opcional — fallback embutido no script)
-    if ! command -v dig &>/dev/null; then
-        apt-get install -y -qq dnsutils bind-tools 2>>"$LOGFILE" || true
     fi
 
     log_ok "Dependências OK"
@@ -317,56 +308,6 @@ deep_test() {
     fi
 }
 
-# ─── envio de e-mail ─────────────────────────────────────────────────────────
-# Envia diretamente ao MX do Gmail via SMTP sem autenticação (SMTP direto,
-# como qualquer servidor de e-mail faz). Requer porta 25 liberada no firewall.
-send_report() {
-    local status_label="$1"   # OK | AVISO | CRITICO
-    local summary="$2"
-    local logfile="$3"
-
-    local subject boundary filename encoded_log tmp_mail mx_host
-    subject="[disktest][$status_label] $(hostname -s) — $(date '+%Y-%m-%d %H:%M')"
-    boundary="disktest_$(date +%s)"
-    filename=$(basename "$logfile")
-    encoded_log=$(base64 "$logfile")
-    tmp_mail=$(mktemp /tmp/disktest_mail_XXXXXX)
-
-    # Resolve MX dinamicamente; cai no MX conhecido se dig não estiver disponível
-    mx_host=$(dig +short MX gmail.com 2>/dev/null \
-              | sort -n | awk 'NR==1{print $2}' | sed 's/\.$//')
-    mx_host="${mx_host:-$GMAIL_MX}"
-
-    {
-        printf "To: %s\r\n"          "$EMAIL_RECIPIENT"
-        printf "From: %s\r\n"        "$EMAIL_FROM"
-        printf "Subject: %s\r\n"     "$subject"
-        printf "MIME-Version: 1.0\r\n"
-        printf "Content-Type: multipart/mixed; boundary=\"%s\"\r\n" "$boundary"
-        printf "\r\n"
-        printf -- "--%s\r\n"         "$boundary"
-        printf "Content-Type: text/plain; charset=utf-8\r\n\r\n"
-        printf "%s\r\n\r\n"          "$summary"
-        printf -- "--%s\r\n"         "$boundary"
-        printf "Content-Type: application/octet-stream\r\n"
-        printf "Content-Disposition: attachment; filename=\"%s\"\r\n" "$filename"
-        printf "Content-Transfer-Encoding: base64\r\n\r\n"
-        printf "%s\r\n"              "$encoded_log"
-        printf -- "--%s--\r\n"       "$boundary"
-    } > "$tmp_mail"
-
-    curl --silent --show-error \
-         --url "smtp://$mx_host:25" \
-         --mail-from "$EMAIL_FROM" \
-         --mail-rcpt "$EMAIL_RECIPIENT" \
-         --upload-file "$tmp_mail" \
-         2>>"$LOGFILE" \
-        && log_ok "Relatório enviado para $EMAIL_RECIPIENT (via $mx_host)" \
-        || log_err "Falha ao enviar e-mail — porta 25 bloqueada ou MX inacessível"
-
-    rm -f "$tmp_mail"
-}
-
 # ─── main ─────────────────────────────────────────────────────────────────────
 main() {
     mkdir -p "$(dirname "$LOGFILE")"
@@ -421,33 +362,20 @@ main() {
     log "Término : $(date)"
     log "Log     : $LOGFILE"
 
-    local status_label summary
     if [ ${#DISKS_WITH_ISSUES[@]} -gt 0 ]; then
         log "${RED}${BOLD}STATUS  : ATENÇÃO — discos com problemas:${NC}"
-        summary="RESULTADO: CRÍTICO — ${#DISKS_WITH_ISSUES[@]} disco(s) com problemas.\n\n"
         for entry in "${DISKS_WITH_ISSUES[@]}"; do
             IFS=':' read -r d verdict <<< "$entry"
             log "  ${RED}► Disco $d — $verdict${NC}"
-            summary+="  ► Disco $d — $verdict\n"
         done
-        summary+="\nLog completo em anexo."
-        status_label="CRITICO"
+        exit 1
     elif [ "$ISSUES_TOTAL" -gt 0 ]; then
         log "${YELLOW}${BOLD}STATUS  : $ISSUES_TOTAL disco(s) com anomalias menores — monitorar.${NC}"
-        summary="RESULTADO: AVISO — $ISSUES_TOTAL disco(s) com anomalias menores detectadas.\n\nMonitorar. Log completo em anexo."
-        status_label="AVISO"
+        exit 2
     else
         log "${GREEN}${BOLD}STATUS  : OK — todos os discos estão saudáveis.${NC}"
-        summary="RESULTADO: OK — todos os ${#PD_IDS[@]} disco(s) estão saudáveis.\n\nLog completo em anexo."
-        status_label="OK"
+        exit 0
     fi
-
-    log "\nEnviando relatório por e-mail..."
-    send_report "$status_label" "$(echo -e "$summary")" "$LOGFILE"
-
-    [ "$status_label" = "CRITICO" ] && exit 1
-    [ "$status_label" = "AVISO"   ] && exit 2
-    exit 0
 }
 
 main "$@"
