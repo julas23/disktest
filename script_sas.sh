@@ -18,6 +18,8 @@ SMART_BASE_DEV=""
 declare -a PD_IDS=()
 
 EMAIL_RECIPIENT="julianoas@gmail.com"
+EMAIL_FROM="disktest@$(hostname -f 2>/dev/null || hostname -s)"
+GMAIL_MX="gmail-smtp-in.l.google.com"
 
 # Thresholds para suspeita de problema
 THRESH_TEMP=55          # °C
@@ -42,6 +44,12 @@ install_deps() {
         apt-get install -y -qq ssacli 2>>"$LOGFILE" \
             || log_warn "ssacli não disponível — diagnóstico HP será limitado"
     fi
+
+    # dig para resolução MX dinâmica (opcional — fallback embutido no script)
+    if ! command -v dig &>/dev/null; then
+        apt-get install -y -qq dnsutils bind-tools 2>>"$LOGFILE" || true
+    fi
+
     log_ok "Dependências OK"
 }
 
@@ -310,45 +318,53 @@ deep_test() {
 }
 
 # ─── envio de e-mail ─────────────────────────────────────────────────────────
+# Envia diretamente ao MX do Gmail via SMTP sem autenticação (SMTP direto,
+# como qualquer servidor de e-mail faz). Requer porta 25 liberada no firewall.
 send_report() {
     local status_label="$1"   # OK | AVISO | CRITICO
     local summary="$2"
     local logfile="$3"
 
-    if ! command -v msmtp &>/dev/null; then
-        log_warn "msmtp não encontrado — e-mail não enviado."
-        return
-    fi
-
-    local hostname subject boundary filename encoded_log
-    hostname=$(hostname -s)
-    subject="[disktest][$status_label] $hostname — $(date '+%Y-%m-%d %H:%M')"
-    boundary="boundary_$(date +%s%N)"
+    local subject boundary filename encoded_log tmp_mail mx_host
+    subject="[disktest][$status_label] $(hostname -s) — $(date '+%Y-%m-%d %H:%M')"
+    boundary="disktest_$(date +%s)"
     filename=$(basename "$logfile")
     encoded_log=$(base64 "$logfile")
+    tmp_mail=$(mktemp /tmp/disktest_mail_XXXXXX)
+
+    # Resolve MX dinamicamente; cai no MX conhecido se dig não estiver disponível
+    mx_host=$(dig +short MX gmail.com 2>/dev/null \
+              | sort -n | awk 'NR==1{print $2}' | sed 's/\.$//')
+    mx_host="${mx_host:-$GMAIL_MX}"
 
     {
-        echo "To: $EMAIL_RECIPIENT"
-        echo "From: $EMAIL_RECIPIENT"
-        echo "Subject: $subject"
-        echo "MIME-Version: 1.0"
-        echo "Content-Type: multipart/mixed; boundary=\"$boundary\""
-        echo ""
-        echo "--$boundary"
-        echo "Content-Type: text/plain; charset=utf-8"
-        echo ""
-        echo "$summary"
-        echo ""
-        echo "--$boundary"
-        echo "Content-Type: application/octet-stream"
-        echo "Content-Disposition: attachment; filename=\"$filename\""
-        echo "Content-Transfer-Encoding: base64"
-        echo ""
-        echo "$encoded_log"
-        echo "--$boundary--"
-    } | msmtp "$EMAIL_RECIPIENT" 2>>"$LOGFILE" \
-        && log_ok "Relatório enviado para $EMAIL_RECIPIENT" \
-        || log_err "Falha ao enviar e-mail — verifique ~/.msmtp.log"
+        printf "To: %s\r\n"          "$EMAIL_RECIPIENT"
+        printf "From: %s\r\n"        "$EMAIL_FROM"
+        printf "Subject: %s\r\n"     "$subject"
+        printf "MIME-Version: 1.0\r\n"
+        printf "Content-Type: multipart/mixed; boundary=\"%s\"\r\n" "$boundary"
+        printf "\r\n"
+        printf -- "--%s\r\n"         "$boundary"
+        printf "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        printf "%s\r\n\r\n"          "$summary"
+        printf -- "--%s\r\n"         "$boundary"
+        printf "Content-Type: application/octet-stream\r\n"
+        printf "Content-Disposition: attachment; filename=\"%s\"\r\n" "$filename"
+        printf "Content-Transfer-Encoding: base64\r\n\r\n"
+        printf "%s\r\n"              "$encoded_log"
+        printf -- "--%s--\r\n"       "$boundary"
+    } > "$tmp_mail"
+
+    curl --silent --show-error \
+         --url "smtp://$mx_host:25" \
+         --mail-from "$EMAIL_FROM" \
+         --mail-rcpt "$EMAIL_RECIPIENT" \
+         --upload-file "$tmp_mail" \
+         2>>"$LOGFILE" \
+        && log_ok "Relatório enviado para $EMAIL_RECIPIENT (via $mx_host)" \
+        || log_err "Falha ao enviar e-mail — porta 25 bloqueada ou MX inacessível"
+
+    rm -f "$tmp_mail"
 }
 
 # ─── main ─────────────────────────────────────────────────────────────────────
