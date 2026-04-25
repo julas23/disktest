@@ -17,6 +17,8 @@ CTRL_SLOT=""
 SMART_BASE_DEV=""
 declare -a PD_IDS=()
 
+EMAIL_RECIPIENT="julianoas@gmail.com"
+
 # Thresholds para suspeita de problema
 THRESH_TEMP=55          # °C
 THRESH_DEFECTS=0        # grown defects
@@ -307,6 +309,48 @@ deep_test() {
     fi
 }
 
+# ─── envio de e-mail ─────────────────────────────────────────────────────────
+send_report() {
+    local status_label="$1"   # OK | AVISO | CRITICO
+    local summary="$2"
+    local logfile="$3"
+
+    if ! command -v msmtp &>/dev/null; then
+        log_warn "msmtp não encontrado — e-mail não enviado."
+        return
+    fi
+
+    local hostname subject boundary filename encoded_log
+    hostname=$(hostname -s)
+    subject="[disktest][$status_label] $hostname — $(date '+%Y-%m-%d %H:%M')"
+    boundary="boundary_$(date +%s%N)"
+    filename=$(basename "$logfile")
+    encoded_log=$(base64 "$logfile")
+
+    {
+        echo "To: $EMAIL_RECIPIENT"
+        echo "From: $EMAIL_RECIPIENT"
+        echo "Subject: $subject"
+        echo "MIME-Version: 1.0"
+        echo "Content-Type: multipart/mixed; boundary=\"$boundary\""
+        echo ""
+        echo "--$boundary"
+        echo "Content-Type: text/plain; charset=utf-8"
+        echo ""
+        echo "$summary"
+        echo ""
+        echo "--$boundary"
+        echo "Content-Type: application/octet-stream"
+        echo "Content-Disposition: attachment; filename=\"$filename\""
+        echo "Content-Transfer-Encoding: base64"
+        echo ""
+        echo "$encoded_log"
+        echo "--$boundary--"
+    } | msmtp "$EMAIL_RECIPIENT" 2>>"$LOGFILE" \
+        && log_ok "Relatório enviado para $EMAIL_RECIPIENT" \
+        || log_err "Falha ao enviar e-mail — verifique ~/.msmtp.log"
+}
+
 # ─── main ─────────────────────────────────────────────────────────────────────
 main() {
     mkdir -p "$(dirname "$LOGFILE")"
@@ -361,20 +405,33 @@ main() {
     log "Término : $(date)"
     log "Log     : $LOGFILE"
 
+    local status_label summary
     if [ ${#DISKS_WITH_ISSUES[@]} -gt 0 ]; then
         log "${RED}${BOLD}STATUS  : ATENÇÃO — discos com problemas:${NC}"
+        summary="RESULTADO: CRÍTICO — ${#DISKS_WITH_ISSUES[@]} disco(s) com problemas.\n\n"
         for entry in "${DISKS_WITH_ISSUES[@]}"; do
             IFS=':' read -r d verdict <<< "$entry"
             log "  ${RED}► Disco $d — $verdict${NC}"
+            summary+="  ► Disco $d — $verdict\n"
         done
-        exit 1
+        summary+="\nLog completo em anexo."
+        status_label="CRITICO"
     elif [ "$ISSUES_TOTAL" -gt 0 ]; then
         log "${YELLOW}${BOLD}STATUS  : $ISSUES_TOTAL disco(s) com anomalias menores — monitorar.${NC}"
-        exit 2
+        summary="RESULTADO: AVISO — $ISSUES_TOTAL disco(s) com anomalias menores detectadas.\n\nMonitorar. Log completo em anexo."
+        status_label="AVISO"
     else
         log "${GREEN}${BOLD}STATUS  : OK — todos os discos estão saudáveis.${NC}"
-        exit 0
+        summary="RESULTADO: OK — todos os ${#PD_IDS[@]} disco(s) estão saudáveis.\n\nLog completo em anexo."
+        status_label="OK"
     fi
+
+    log "\nEnviando relatório por e-mail..."
+    send_report "$status_label" "$(echo -e "$summary")" "$LOGFILE"
+
+    [ "$status_label" = "CRITICO" ] && exit 1
+    [ "$status_label" = "AVISO"   ] && exit 2
+    exit 0
 }
 
 main "$@"
